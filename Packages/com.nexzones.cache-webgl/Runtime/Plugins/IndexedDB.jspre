@@ -7,11 +7,35 @@ Module.IDB.OpenDatabase = function(dbName, version, identifier, gameObjectName, 
         var goName = UTF8ToString(gameObjectName); 
         var callback = UTF8ToString(callbackMethod); 
 
+        var answered = false;
         try {
             if (typeof indexedDB === "undefined") {
                 indexedDB = IDBFS.indexedDB
             }
             var request = indexedDB.open(dbNameStr, versionNum);
+            var answer = function (payload) {
+                // 开库在 C# 侧是**独占**操作:它不回调,整条队列就停在这儿,
+                // 之后每一次读写都拿到"库没打开",上层判成"没缓存"→ 整库重下。
+                // 所以这里只许回一次,而且**必须**回一次。
+                if (answered) return;
+                answered = true;
+                Module['SendMessage'](goName, callback, JSON.stringify(payload));
+            };
+
+            // 🔴 没有这个处理器,被挡住时 onsuccess / onerror **一个都不会来**。
+            //
+            // `indexedDB.open` 要升级版本、而同源另一个连接还开着旧版本时,
+            // 浏览器既不成功也不失败,只派发 blocked,然后**无限期等**那个连接关掉。
+            // 桌面编辑器里编辑器窗口和预览 iframe 同源,正好是这个形状
+            // (GitHub #27:两个字体包 24.6MB 每次预览都重下,[缓存写入] 两次都失败)。
+            //
+            // 挡住了就先回 false 让队列往下走;那个连接关掉之后 onsuccess 还会来,
+            // 到时候照样把 dbInstance 设上 —— 缓存从那一刻起就能用了,
+            // 重复的那次回调 C# 侧按 id 对账会丢掉并出声,不会错乱。
+            request.onblocked = function() {
+                console.warn("[缓存] 开库被同源的另一个连接挡住了(它还开着旧版本):" + dbNameStr);
+                answer({ id: idInt, success: false, error: "Open blocked by another connection" });
+            };
 
             request.onupgradeneeded = function(event) {
                 var db = event.target.result;
@@ -24,18 +48,28 @@ Module.IDB.OpenDatabase = function(dbName, version, identifier, gameObjectName, 
             request.onsuccess = function(event) {
                 var db = event.target.result;
                 Module['dbInstance'] = db;
-                Module['SendMessage'](goName, callback, JSON.stringify({ id: idInt, success: true, message: "Database opened" }));
+                // 🔴 别人要升级版本时必须让路,否则**我们**就成了挡住别人的那个连接。
+                // 不关的话,另一个窗口的 open 会一直 blocked,它那边整层缓存静默失效。
+                db.onversionchange = function() {
+                    console.warn("[缓存] 另一个窗口要升级这个库,先关掉本窗口的连接:" + dbNameStr);
+                    try { db.close(); } catch (e) {}
+                    if (Module['dbInstance'] === db) Module['dbInstance'] = null;
+                };
+                answer({ id: idInt, success: true, message: "Database opened" });
             };
 
             request.onerror = function(event) {
                 console.error("IndexedDB error:", event);
-                Module['SendMessage'](goName, callback, JSON.stringify({ id: idInt, success: false, error: "Error opening database" }));
+                answer({ id: idInt, success: false, error: "Error opening database" });
             };
         } catch (e) {
             // indexedDB.open 同步抛(SecurityError/隐私模式等)也必回调,否则 init op
             // 永挂、串行队列卡死。回调 false 让上层按"无缓存"降级。
             console.error("OpenDatabase exception", e);
-            Module['SendMessage'](goName, callback, JSON.stringify({ id: idInt, success: false, error: "OpenDatabase exception: " + e }));
+            if (!answered) {
+                answered = true;
+                Module['SendMessage'](goName, callback, JSON.stringify({ id: idInt, success: false, error: "OpenDatabase exception: " + e }));
+            }
         }
     };
 

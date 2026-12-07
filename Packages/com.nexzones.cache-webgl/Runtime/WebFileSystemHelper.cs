@@ -99,6 +99,8 @@ public class WebFileSystemHelper : MonoBehaviour
         public bool exclusive;
         public float enqueuedAt;
         public float startedAt;
+        /// 已经为"卡着"报过一次了 —— 每帧都报就成了刷屏
+        public bool stuckReported;
     }
 
     /// 同时在途的上限。放开并发是为了不让一条小操作排在整批媒体后面,
@@ -107,6 +109,19 @@ public class WebFileSystemHelper : MonoBehaviour
 
     /// 超过这个秒数(等待或执行)就出声。只在**慢的时候**响,平时全程静默。
     private const float SLOW_OP_SECONDS = 1.0f;
+
+    /// <summary>
+    /// 还**没回来**的操作卡过这个秒数,就先报一次(GitHub #27)。
+    ///
+    /// 🔴 原来 `ReportIfSlow` 只在操作**完成时**才判快慢 —— 于是**永远回不来的
+    /// 那种**反而一个字都不报,而那恰恰是最该报的一种。同事那份日志里
+    /// 整层缓存从头到尾是死的、两个字体包各重下十几分钟,而这个本该抓住它的
+    /// 探针一行都没响。
+    ///
+    /// 这里只是**出声**,不做任何超时处理:操作该回来还是要等它回来,
+    /// 不拿超时假装它结束了。
+    /// </summary>
+    private const float STUCK_OP_SECONDS = 5.0f;
 
     private readonly List<PendingOp> waitingQueue = new List<PendingOp>();
     private readonly Dictionary<int, PendingOp> inFlight = new Dictionary<int, PendingOp>();
@@ -244,8 +259,27 @@ public class WebFileSystemHelper : MonoBehaviour
     // Callback after database opened
     public void OnDatabaseOpened(string message)
     {
+        // 🔴 开库失败必须**出声**(GitHub #27)。
+        //
+        // 它失败之后 `Module.dbInstance` 一直是空的,于是后面每一次读写都答
+        // "库没打开",上层一律判成"这个文件没缓存过"→ **整库每次重下,而且
+        // 从头到尾一个字都不报**。同事那两个字体包(24.6MB)就是这么每次预览
+        // 重下一遍的,只有我后来加的那条回读探针才看得出来。
+        //
+        // 这里只报事实,不做任何降级处理 —— 缓存不可用就是不可用,
+        // 不假装它还在。
+        var opened = JsonUtility.FromJson<CallbackResult>(message);
+        if (opened != null && !opened.success && !openFailureReported)
+        {
+            openFailureReported = true;
+            Debug.LogError($"[缓存] 开库失败({opened.error})—— 这一轮**整层缓存不可用**," +
+                           "所有文件都会走网络重新下载(字体包一个就是十几 MB)");
+        }
         HandleCallback(message);
     }
+
+    /// 开库失败只报一次(它可能被重试,刷屏没意义)
+    private bool openFailureReported;
 
     // Callback after data saved
     public void OnDataSaved(string data)
@@ -296,6 +330,7 @@ public class WebFileSystemHelper : MonoBehaviour
         {
             DispatchReady();
             CollectCompleted();
+            ReportStuck();
             yield return null;
         }
     }
@@ -322,6 +357,35 @@ public class WebFileSystemHelper : MonoBehaviour
             waitingQueue.RemoveAt(i);
             i--;
             StartOp(op);
+        }
+    }
+
+    /// <summary>
+    /// 卡着没回来的操作,每条报一次(见 STUCK_OP_SECONDS)。
+    /// 独占的那条(开库)卡住时整条队列都停着,所以它卡住要说得更重。
+    /// </summary>
+    private void ReportStuck()
+    {
+        if (inFlight.Count == 0) return;
+        float now = Time.realtimeSinceStartup;
+        foreach (var kv in inFlight)
+        {
+            var op = kv.Value;
+            if (op == null || op.stuckReported) continue;
+            if (now - op.startedAt < STUCK_OP_SECONDS) continue;
+            op.stuckReported = true;
+            string name = op.key.Length > 0 ? op.key : "(无名)";
+            if (op.exclusive)
+            {
+                Debug.LogError($"[缓存队列] {name} 发出去 {(now - op.startedAt):F1}s 还没回来 —— " +
+                               $"它是独占操作,**整层缓存现在是停着的**,后面每个文件都会走网络重下;" +
+                               $"队列里还排着 {waitingQueue.Count} 条");
+            }
+            else
+            {
+                Debug.LogWarning($"[缓存队列] {name} 发出去 {(now - op.startedAt):F1}s 还没回来;" +
+                                 $"在途 {inFlight.Count} 条, 队列里还有 {waitingQueue.Count} 条");
+            }
         }
     }
 

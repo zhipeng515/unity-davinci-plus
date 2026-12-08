@@ -42,6 +42,11 @@ public class Davinci : MonoBehaviour
 
     private Texture2D loadingPlaceholder, errorPlaceholder;
 
+    /// 还没有东西可画的那一段,把目标压成透明用的(Gitee IKVM73,2026-12-08)。
+    /// heldAlpha = 压之前的 alpha,图到了原样还回去。
+    private bool alphaHeld;
+    private float heldAlpha = 1f;
+
     private UnityAction onStartAction,
         onDownloadedAction,
         onEndAction;
@@ -532,6 +537,8 @@ public class Davinci : MonoBehaviour
 
         if (loadingPlaceholder != null)
             SetLoadingImage();
+        else
+            HoldTransparentUntilLoaded();
 
         if (onStartAction != null)
             onStartAction.Invoke();
@@ -782,6 +789,117 @@ public class Davinci : MonoBehaviour
         StartCoroutine(ImageLoader(texture));
     }
 
+    /// <summary>
+    /// 图还没到、目标又没有东西可画的时候,先把它压成**透明**。
+    ///
+    /// 🔴 Unity 对**没有 sprite 的 Image / 没有 texture 的 RawImage** 会画一个
+    /// 纯色方块(颜色就是 graphic.color,默认白)。同事报的「打开 UI 时等图片
+    /// 加载,所有窗口都是大白方块」(Gitee IKVM73,2026-12-08)就是它;故事线
+    /// 封面早先单独修过同一个病(#IKM3Y8 的 StorylineSceneCard),那次是一处一处
+    /// 修的 —— 这次收在加载器里,所有调用点一起管,以后新加的调用点天然就有。
+    ///
+    /// 🔴 用 **alpha 归零**,不用 `enabled = false`:禁用的 Graphic 不接射线,
+    /// 而按钮的 targetGraphic 常常就是这张图(#IKIRJY 第六轮:两个图都不启用
+    /// → 按钮点不动,表现成"游戏卡死")。透明但在场 = 看不见、仍可点。
+    ///
+    /// 只管**本来就没东西可画**的那一刻:
+    /// · 已经有图的(换图、已经贴了默认皮)不碰 —— 碰了就是换图时先闪一下空;
+    /// · 调用方自己已经压成透明的(alpha 本来就是 0)也不碰 —— 那是它的状态,
+    ///   我们还回去反而会把它不想显示的东西亮出来。
+    /// </summary>
+    private void HoldTransparentUntilLoaded()
+    {
+        if (targetObj == null || alphaHeld)
+            return;
+
+        switch (rendererType)
+        {
+            case RendererType.uiImage:
+                Image image = targetObj.GetComponent<Image>();
+                if (image == null || image.sprite != null || image.overrideSprite != null)
+                    return;
+                if (image.color.a <= 0f) return;
+                heldAlpha = image.color.a;
+                Color ic = image.color;
+                ic.a = 0f;
+                image.color = ic;
+                alphaHeld = true;
+                break;
+
+            case RendererType.rawImage:
+                RawImage rawImage = targetObj.GetComponent<RawImage>();
+                if (rawImage == null || rawImage.texture != null)
+                    return;
+                if (rawImage.color.a <= 0f) return;
+                heldAlpha = rawImage.color.a;
+                Color rc = rawImage.color;
+                rc.a = 0f;
+                rawImage.color = rc;
+                alphaHeld = true;
+                break;
+
+            case RendererType.sprite:
+                SpriteRenderer spriteRenderer = targetObj.GetComponent<SpriteRenderer>();
+                if (spriteRenderer == null || spriteRenderer.sprite != null)
+                    return;
+                if (spriteRenderer.color.a <= 0f) return;
+                heldAlpha = spriteRenderer.color.a;
+                Color sc = spriteRenderer.color;
+                sc.a = 0f;
+                spriteRenderer.color = sc;
+                alphaHeld = true;
+                break;
+
+            // RendererType.renderer(3D 材质)不碰:透不透明由着色器的混合模式决定,
+            // 把 _Color 的 alpha 压成 0 在不透明着色器上根本不是"看不见"。
+        }
+    }
+
+    /// <summary>
+    /// 图到了(或者错误占位图到了),把压下去的 alpha 原样还回去。
+    ///
+    /// 🔴 必须排在读 `color.a` 的淡入逻辑**之前** —— 淡入是拿当前 alpha 当目标值的,
+    /// 还没还回去就读,目标值是 0,图贴上了也永远不显示。
+    ///
+    /// 当前 alpha 已经不是 0 了 = 这中间有别人接管了这块图形(例如视频按钮等首帧
+    /// 时自己做的透明/还原),那就不还 —— 别把它的状态覆盖掉。
+    /// </summary>
+    private void ReleaseHeldAlpha()
+    {
+        if (!alphaHeld)
+            return;
+        alphaHeld = false;
+        if (targetObj == null)
+            return;
+
+        switch (rendererType)
+        {
+            case RendererType.uiImage:
+                Image image = targetObj.GetComponent<Image>();
+                if (image == null || image.color.a != 0f) return;
+                Color ic = image.color;
+                ic.a = heldAlpha;
+                image.color = ic;
+                break;
+
+            case RendererType.rawImage:
+                RawImage rawImage = targetObj.GetComponent<RawImage>();
+                if (rawImage == null || rawImage.color.a != 0f) return;
+                Color rc = rawImage.color;
+                rc.a = heldAlpha;
+                rawImage.color = rc;
+                break;
+
+            case RendererType.sprite:
+                SpriteRenderer spriteRenderer = targetObj.GetComponent<SpriteRenderer>();
+                if (spriteRenderer == null || spriteRenderer.color.a != 0f) return;
+                Color sc = spriteRenderer.color;
+                sc.a = heldAlpha;
+                spriteRenderer.color = sc;
+                break;
+        }
+    }
+
     private void SetLoadingImage()
     {
         switch (rendererType)
@@ -882,6 +1000,8 @@ public class Davinci : MonoBehaviour
                         border == Vector4.zero ? SpriteMeshType.Tight : SpriteMeshType.FullRect, border);
 
                     image.sprite = sprite;
+                    // 压下去的 alpha 先还回来 —— 下面的淡入拿当前 alpha 当目标值
+                    ReleaseHeldAlpha();
                     InvokeLoadedOnce();
                     color = image.color;
                     maxAlpha = color.a;
@@ -909,6 +1029,7 @@ public class Davinci : MonoBehaviour
                         break;
 
                     rawImage.texture = texture;
+                    ReleaseHeldAlpha();
                     InvokeLoadedOnce();
 
                     if (fadeTime > 0)
@@ -944,6 +1065,7 @@ public class Davinci : MonoBehaviour
                         border == Vector4.zero ? SpriteMeshType.Tight : SpriteMeshType.FullRect, border);
 
                     spriteRenderer.sprite = spriteImage;
+                    ReleaseHeldAlpha();
                     InvokeLoadedOnce();
                     color = spriteRenderer.color;
                     maxAlpha = color.a;

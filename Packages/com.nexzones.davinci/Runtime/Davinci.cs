@@ -47,6 +47,77 @@ public class Davinci : MonoBehaviour
     private bool alphaHeld;
     private float heldAlpha = 1f;
 
+    /// <summary>
+    /// 淡入的目标 alpha。**认目标图形,不认当前颜色。**
+    ///
+    /// 🔴 原来每一处淡入都是现读当前 alpha 当目标值(`maxAlpha = color.a`),
+    /// 而淡入自己第一件事就是把 alpha 压到 0 再往上走。于是上一次淡入还在飞的
+    /// 时候又贴一张图,这一次读到的是**半路上的 alpha** —— 目标值一次比一次低,
+    /// 几何衰减:点一次暗一点,点够次数就彻底看不见,而且再也回不来
+    /// (下一次又从"现在这个更低的值"重新起算)。
+    ///
+    /// 同事实测(Gitee IKVM73,2026-12-08):「点击左侧列表图标……中间区域的
+    /// 立绘大图会变暗、变透明一些,反复点击左侧图标,右侧立绘会反复透明,
+    /// 直至消失,不可恢复」。他猜的机制("还没恢复透明度时再次点击,多个半透
+    /// 效果叠加")就是这个。
+    ///
+    /// 口径:第一次对这块图形淡入时记一笔;记录还在的期间沿用同一个值,不读
+    /// 半路的 alpha;**引用计数归零**(所有在飞的淡入都走完)才销记录 ——
+    /// 先完的那次就把记录销掉的话,紧接着的第三次又会读到半路值。
+    ///
+    /// 记录销掉之后下一次重新认当前 alpha,所以调用方在两次加载之间合法改过
+    /// 透明度(置灰、选中态)仍然算它的。
+    ///
+    /// Davinci 每次加载都是 `new GameObject` + 新组件,所以这张表必须是
+    /// **静态**的、按目标图形索引 —— 存在实例上等于没存。
+    /// </summary>
+    private class FadeBase
+    {
+        public float alpha;
+        public int running;
+    }
+
+    private static readonly Dictionary<UnityEngine.Object, FadeBase> fadeBases
+        = new Dictionary<UnityEngine.Object, FadeBase>();
+
+    /// 开始一次淡入,拿到该用的目标 alpha。
+    private static float BeginFade(UnityEngine.Object target, float currentAlpha)
+    {
+        if (target == null) return currentAlpha;
+        PruneFadeBases();
+        FadeBase fb;
+        if (!fadeBases.TryGetValue(target, out fb))
+        {
+            fb = new FadeBase { alpha = currentAlpha, running = 0 };
+            fadeBases[target] = fb;
+        }
+        fb.running++;
+        return fb.alpha;
+    }
+
+    /// 一次淡入走完。还有别的淡入在飞就只减计数,记录留着。
+    private static void EndFade(UnityEngine.Object target)
+    {
+        if (target == null) return;
+        FadeBase fb;
+        if (!fadeBases.TryGetValue(target, out fb)) return;
+        fb.running--;
+        if (fb.running <= 0) fadeBases.Remove(target);
+    }
+
+    /// 目标被销毁(换场景/列表重建)之后留下的空壳记录。协程被 StopAllCoroutines
+    /// 掐断那种路径也会漏一条计数,靠这里收尾 —— 表本来就只有几条,扫一遍很便宜。
+    private static void PruneFadeBases()
+    {
+        if (fadeBases.Count < 16) return;
+        var dead = new List<UnityEngine.Object>();
+        foreach (var kv in fadeBases)
+        {
+            if (kv.Key == null) dead.Add(kv.Key);
+        }
+        for (int i = 0; i < dead.Count; i++) fadeBases.Remove(dead[i]);
+    }
+
     private UnityAction onStartAction,
         onDownloadedAction,
         onEndAction;
@@ -964,24 +1035,37 @@ public class Davinci : MonoBehaviour
                     InvokeLoadedOnce();
                     float maxAlpha;
 
-                    if (fadeTime > 0 && renderer.material.HasProperty("_Color"))
+                    if (renderer.material.HasProperty("_Color"))
                     {
                         color = renderer.material.color;
-                        maxAlpha = color.a;
+                        // 目标 alpha 认这块 renderer,不读半路值(见 fadeBases)
+                        maxAlpha = BeginFade(renderer, color.a);
 
-                        color.a = 0;
-
-                        renderer.material.color = color;
-                        float time = Time.time;
-                        while (color.a < maxAlpha)
+                        if (fadeTime > 0)
                         {
-                            color.a = Mathf.Lerp(0, maxAlpha, (Time.time - time) / fadeTime);
+                            color.a = 0;
 
-                            if (renderer != null)
-                                renderer.material.color = color;
+                            renderer.material.color = color;
+                            float time = Time.time;
+                            while (color.a < maxAlpha)
+                            {
+                                color.a = Mathf.Lerp(0, maxAlpha, (Time.time - time) / fadeTime);
 
-                            yield return null;
+                                if (renderer != null)
+                                    renderer.material.color = color;
+
+                                yield return null;
+                            }
                         }
+
+                        // 钉在目标值上:循环只保证 >= 目标值,被打断的那次停在半路
+                        if (renderer != null)
+                        {
+                            color = renderer.material.color;
+                            color.a = maxAlpha;
+                            renderer.material.color = color;
+                        }
+                        EndFade(renderer);
                     }
 
                     break;
@@ -1004,7 +1088,7 @@ public class Davinci : MonoBehaviour
                     ReleaseHeldAlpha();
                     InvokeLoadedOnce();
                     color = image.color;
-                    maxAlpha = color.a;
+                    maxAlpha = BeginFade(image, color.a);
 
                     if (fadeTime > 0)
                     {
@@ -1021,6 +1105,14 @@ public class Davinci : MonoBehaviour
                             yield return null;
                         }
                     }
+
+                    if (image != null)
+                    {
+                        color = image.color;
+                        color.a = maxAlpha;
+                        image.color = color;
+                    }
+                    EndFade(image);
                     break;
                 case RendererType.rawImage:
                     RawImage rawImage = targetObj.GetComponent<RawImage>();
@@ -1032,11 +1124,11 @@ public class Davinci : MonoBehaviour
                     ReleaseHeldAlpha();
                     InvokeLoadedOnce();
 
+                    color = rawImage.color;
+                    maxAlpha = BeginFade(rawImage, color.a);
+
                     if (fadeTime > 0)
                     {
-                        color = rawImage.color;
-                        maxAlpha = color.a;
-
                         color.a = 0;
 
                         rawImage.color = color;
@@ -1051,6 +1143,14 @@ public class Davinci : MonoBehaviour
                             yield return null;
                         }
                     }
+
+                    if (rawImage != null)
+                    {
+                        color = rawImage.color;
+                        color.a = maxAlpha;
+                        rawImage.color = color;
+                    }
+                    EndFade(rawImage);
 
                     break;
                 case RendererType.sprite:
@@ -1068,7 +1168,7 @@ public class Davinci : MonoBehaviour
                     ReleaseHeldAlpha();
                     InvokeLoadedOnce();
                     color = spriteRenderer.color;
-                    maxAlpha = color.a;
+                    maxAlpha = BeginFade(spriteRenderer, color.a);
 
                     if (fadeTime > 0)
                     {
@@ -1085,6 +1185,14 @@ public class Davinci : MonoBehaviour
                             yield return null;
                         }
                     }
+
+                    if (spriteRenderer != null)
+                    {
+                        color = spriteRenderer.color;
+                        color.a = maxAlpha;
+                        spriteRenderer.color = color;
+                    }
+                    EndFade(spriteRenderer);
                     break;
             }
 

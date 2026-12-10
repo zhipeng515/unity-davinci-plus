@@ -10,7 +10,36 @@ namespace Nexzones.Cache
 
 public abstract class BaseCacheManager
 {
+    /// <summary>
+    /// 全局缓存开关。判据是「**素材源**在不在本机」:素材走 127.0.0.1(桌面预览的
+    /// 本机素材服务)时秒发,再进 IndexedDB 零收益、纯负担,所以关掉。
+    /// </summary>
     public static bool GlobalCached { get; set; } = true;
+
+    /// <summary>
+    /// 全局开关之外的**放行名单**(按 URL 问)。
+    ///
+    /// 🔴 一条轴上不能有两道闸,而下面这道替上面那道回答(GitHub #27, 2026-12-10)。
+    ///
+    /// 上层早就按 URL 放行了字体包(`AppManager.ShouldCacheDownload`:字体包内容
+    /// 固定、按名字寻址、永远走 fontHost=全球 CDN),可缓存实现里每个口子第一行
+    /// 都是 `if (!GlobalCached) return;` —— 桌面预览里 GlobalCached 恒 false,于是
+    /// `SaveCache` 空转、紧接着的 `FindCache` 答"不存在",和"真的没缓存过"长得
+    /// 一模一样,而且全程一个字都不打。表现:同事每开一次预览重下 24.6MB 字体包,
+    /// 等 1421 秒,日志里只有两条含糊的 `[缓存写入] 失败`。
+    ///
+    /// 全局开关是按素材源算出来的,它**管不了不走素材源的那条路**。所以这一层
+    /// 一律问 <see cref="CacheableUrl"/>,别再直接读 GlobalCached。
+    /// </summary>
+    public static Func<string, bool> AlwaysCacheUrl;
+
+    /// <summary>这个 URL 该不该走缓存层:全局开着就都缓存,关着也要放行名单里那几路。</summary>
+    public static bool CacheableUrl(string url)
+    {
+        if (GlobalCached) return true;
+        var always = AlwaysCacheUrl;
+        return always != null && !string.IsNullOrEmpty(url) && always(url);
+    }
     protected string filePath;
     protected Dictionary<string, DateTime> cacheExpiry = new Dictionary<string, DateTime>();
     protected string expiryFilePath;
